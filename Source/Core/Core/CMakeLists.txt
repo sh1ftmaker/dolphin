@@ -128,6 +128,8 @@ add_library(core
   GeckoCode.h
   GeckoCodeConfig.cpp
   GeckoCodeConfig.h
+  HLE/HLE_FsaHarness.cpp
+  HLE/HLE_FsaHarness.h
   HLE/HLE_Misc.cpp
   HLE/HLE_Misc.h
   HLE/HLE_OS.cpp
