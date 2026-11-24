@@ -937,6 +937,8 @@ bool Jit64::SetEmitterStateToFreeCodeRegion()
   return true;
 }
 
+u8 g_fsa_cov[0x01800000 / 4];
+
 bool Jit64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
 {
   js.firstFPInstructionFound = false;
@@ -1093,6 +1095,13 @@ bool Jit64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
 
     if (HandleFunctionHooking(op.address))
       break;
+
+    // FSA work: per-instruction execution coverage (byte per guest instruction, 24 MiB MEM1).
+    if ((op.address & 0xFE000000) == 0x80000000 && (op.address & 0x01FFFFFF) < 0x01800000)
+    {
+      MOV(64, R(RSCRATCH), ImmPtr(&g_fsa_cov[(op.address & 0x01FFFFFF) >> 2]));
+      MOV(8, MatR(RSCRATCH), Imm8(1));
+    }
 
     if (op.skip)
     {

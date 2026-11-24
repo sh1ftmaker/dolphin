@@ -22,6 +22,77 @@
 #include "Core/DolphinAnalytics.h"
 #include "Core/Host.h"
 #include "Core/System.h"
+#include "Core/State.h"
+#include "Core/Movie.h"
+#include "Core/HW/Memmap.h"
+#include "Core/Config/MainSettings.h"
+#include "Common/Config/Config.h"
+#include <thread>
+#include <fstream>
+#include <sstream>
+#include <fcntl.h>
+#include <sys/stat.h>
+
+// FSA work: DOLPHIN_CTL=<fifo> -- line commands for scripted runs:
+// shot NAME | save PATH | load PATH | pause | run | frame | speed X |
+// peek ADDR LEN | poke ADDR HEX32 | dump PATH | quit
+extern u8 g_fsa_cov[0x01800000 / 4];
+static void CtlThread(std::string path)
+{
+  mkfifo(path.c_str(), 0600);
+  for (;;)
+  {
+    std::ifstream in(path);
+    std::string line;
+    while (std::getline(in, line))
+    {
+      std::istringstream ss(line);
+      std::string cmd;
+      ss >> cmd;
+      auto& sys = Core::System::GetInstance();
+      if (cmd == "shot") { std::string n; ss >> n; Core::SaveScreenShot(n); }
+      else if (cmd == "save") { std::string n; ss >> n; State::SaveAs(sys, n); }
+      else if (cmd == "load") { std::string n; ss >> n; State::LoadAs(sys, n); }
+      else if (cmd == "pause") Core::SetState(sys, Core::State::Paused);
+      else if (cmd == "run") Core::SetState(sys, Core::State::Running);
+      else if (cmd == "speed") { float x; ss >> x; Config::SetCurrent(Config::MAIN_EMULATION_SPEED, x); }
+      else if (cmd == "frame") { printf("[ctl] frame %llu\n", (unsigned long long)sys.GetMovie().GetCurrentFrame()); }
+      else if (cmd == "peek")
+      {
+        std::string a; u32 len = 4; ss >> a >> len;
+        u32 addr = (u32)strtoul(a.c_str(), nullptr, 16);
+        std::vector<u8> buf(len);
+        sys.GetMemory().CopyFromEmu(buf.data(), addr, len);
+        printf("[ctl] peek %08X:", addr);
+        for (u32 i = 0; i < len; i++) printf("%s%02X", (i % 4) ? "" : " ", buf[i]);
+        printf("\n");
+      }
+      else if (cmd == "poke")
+      {
+        std::string a, v; ss >> a >> v;
+        sys.GetMemory().Write_U32((u32)strtoul(v.c_str(), nullptr, 16), (u32)strtoul(a.c_str(), nullptr, 16) & 0x01FFFFFF);
+        printf("[ctl] poke %s = %s\n", a.c_str(), v.c_str());
+      }
+      else if (cmd == "dump")
+      {
+        std::string n; ss >> n;
+        FILE* f = fopen(n.c_str(), "wb");
+        if (f) { fwrite(sys.GetMemory().GetRAM(), 1, sys.GetMemory().GetRamSizeReal(), f); fclose(f); }
+        printf("[ctl] dumped %s\n", n.c_str());
+      }
+      else if (cmd == "covdump")
+      {
+        std::string n; ss >> n;
+        FILE* f = fopen(n.c_str(), "wb");
+        if (f) { fwrite(g_fsa_cov, 1, sizeof(g_fsa_cov), f); fclose(f); }
+        printf("[ctl] covdump %s\n", n.c_str());
+      }
+      else if (cmd == "covreset") { memset(g_fsa_cov, 0, sizeof(g_fsa_cov)); printf("[ctl] covreset\n"); }
+      else if (cmd == "quit") raise(SIGTERM);
+      fflush(stdout);
+    }
+  }
+}
 
 #include "UICommon/CommandLineParse.h"
 #ifdef USE_DISCORD_PRESENCE
@@ -312,6 +383,8 @@ int main(const int argc, char* argv[])
 #ifdef USE_DISCORD_PRESENCE
   Discord::UpdateDiscordPresence();
 #endif
+  if (const char* ctl = getenv("DOLPHIN_CTL"))
+    std::thread(CtlThread, std::string(ctl)).detach();
 
   s_platform->MainLoop();
   Core::Stop(Core::System::GetInstance());
