@@ -10,6 +10,8 @@
 #include <fstream>
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <map>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -23,6 +25,8 @@
 // Spec file (one directive per line, '#' comments; numbers in hex unless noted):
 //   out DIR                 run directory: sync.jsonl, state.jsonl (and inputs.jsonl when recording)
 //   inputs FILE             replay this inputs file (docs/HARNESS.md format); without it: record
+//   script FILE             run this input script (fsaport docs/HARNESS.md "Scripted input"); its
+//                           input is recorded to inputs.jsonl; ticks are relative to the anchors
 //   tick N                  (decimal) tick sync points every N reads (default 60, as the port)
 //   shot N                  (decimal) save a screenshot at read N (user dir ScreenShots/, as nNNNNNN)
 //   stop N                  (decimal) after read N-1: close the streams and raise SIGTERM
@@ -62,6 +66,7 @@ struct Spec
   bool on = false;
   std::string out;
   std::string inputs;
+  std::string script;
   long long stop = -1;
   std::vector<u32> shots;
   u32 tick = 60;
@@ -153,6 +158,226 @@ void LoadInputs(const std::string& path)
   }
 }
 
+// --- input script (fsaport docs/HARNESS.md "Scripted input", platform/harness.cpp) ---
+enum StepKind
+{
+  kWait,
+  kWaitReads,
+  kPress,
+  kHold,
+  kStick,
+  kEnd
+};
+struct Term
+{
+  int key;                    // -1 mode, -2 stage, -3 level, else an index into s_spec.globals
+  std::vector<double> vals;   // NaN = null
+};
+struct ScriptStep
+{
+  int kind = kEnd;
+  u16 buttons = 0;
+  u32 every = 1;
+  u32 reads = 0;
+  s8 sx = 0, sy = 0;
+  long long timeout = -1;
+  bool has_cond = false;
+  std::vector<Term> cond;
+};
+std::vector<ScriptStep> s_steps;
+bool s_script = false;
+bool s_script_done = false;
+bool s_step_active = false;
+size_t s_step = 0;
+u32 s_step_start = 0;
+u32 s_anchor = 0;
+
+bool ScriptFail(const std::string& why)
+{
+  fprintf(stderr, "[fsa-harness] script: %s\n", why.c_str());
+  return false;
+}
+
+bool LoadScript(const std::string& path)
+{
+  std::ifstream in(path);
+  std::stringstream text;
+  text << in.rdbuf();
+  picojson::value doc;
+  const std::string err = picojson::parse(doc, text.str());
+  if (!err.empty())
+    return ScriptFail(path + ": " + err);
+  if (!doc.is<picojson::object>())
+    return ScriptFail("need {\"version\":1,\"steps\":[...]}");
+  const auto& top = doc.get<picojson::object>();
+  for (const auto& [k, v] : top)
+    if (k != "version" && k != "steps" && k != "comment")
+      return ScriptFail("unexpected top-level key " + k);
+  auto ver = top.find("version");
+  auto steps = top.find("steps");
+  if (ver == top.end() || !ver->second.is<double>() || ver->second.get<double>() != 1 ||
+      steps == top.end() || !steps->second.is<picojson::array>())
+    return ScriptFail("need {\"version\":1,\"steps\":[...]}");
+  static const std::pair<const char*, u16> kButtons[] = {
+      {"LEFT", 0x1}, {"RIGHT", 0x2}, {"DOWN", 0x4}, {"UP", 0x8}, {"Z", 0x10}, {"R", 0x20},
+      {"L", 0x40}, {"A", 0x100}, {"B", 0x200}, {"X", 0x400}, {"Y", 0x800}, {"START", 0x1000}};
+  static const char* kKinds[] = {"wait", "wait_reads", "press", "hold", "stick", "end"};
+  const std::map<std::string, std::vector<std::string>> allowed = {
+      {"wait", {"wait"}},          {"wait_reads", {"wait_reads"}},
+      {"press", {"press", "every", "until"}}, {"hold", {"hold", "reads"}},
+      {"stick", {"stick", "reads", "buttons"}}, {"end", {"end"}}};
+  std::map<std::string, int> keys = {{"mode", -1},
+                                     {"stage", -2},
+                                     {"level", -3},
+                                     {"gGameRoot_8053AAF8->field_0x4c", -1},
+                                     {"lbl_80529DEC.mStage_0x118", -2},
+                                     {"lbl_80529DEC.mLevel_0x11c", -3}};
+  for (size_t g = 0; g < s_spec.globals.size(); g++)
+    keys.emplace(s_spec.globals[g].name, (int)g);
+  const auto& arr = steps->second.get<picojson::array>();
+  for (size_t i = 0; i < arr.size(); i++)
+  {
+    const std::string at = "step " + std::to_string(i) + ": ";
+    if (!arr[i].is<picojson::object>())
+      return ScriptFail(at + "not an object");
+    const auto& o = arr[i].get<picojson::object>();
+    std::string kind;
+    int nkinds = 0;
+    for (int k = 0; k < 6; k++)
+    {
+      if (o.count(kKinds[k]))
+      {
+        kind = kKinds[k];
+        nkinds++;
+      }
+    }
+    if (nkinds != 1)
+      return ScriptFail(at + "needs exactly one of wait wait_reads press hold stick end");
+    const auto& ok = allowed.at(kind);
+    for (const auto& [k, v] : o)
+      if (k != "timeout" && k != "comment" && std::find(ok.begin(), ok.end(), k) == ok.end())
+        return ScriptFail(at + "unexpected key " + k + " in a " + kind + " step");
+    auto integer = [&](const char* key, long long lo, long long hi, long long def,
+                       long long* out) {
+      auto it = o.find(key);
+      if (it == o.end())
+      {
+        *out = def;
+        return true;
+      }
+      if (!it->second.is<double>())
+        return ScriptFail(at + key + " must be an integer");
+      const double d = it->second.get<double>();
+      if (d != (double)(long long)d || d < lo || d > hi)
+        return ScriptFail(at + key + " must be an integer in range");
+      *out = (long long)d;
+      return true;
+    };
+    auto buttons = [&](const char* key, u16* out) {
+      *out = 0;
+      auto it = o.find(key);
+      if (it == o.end())
+        return true;
+      if (!it->second.is<picojson::array>())
+        return ScriptFail(at + "buttons are a list of names");
+      for (const auto& b : it->second.get<picojson::array>())
+      {
+        std::string name = b.to_str();
+        for (char& c : name)
+          c = (char)toupper((unsigned char)c);
+        u16 bit = 0;
+        for (const auto& [bn, bv] : kButtons)
+          if (name == bn)
+            bit = bv;
+        if (!bit)
+          return ScriptFail(at + "unknown button " + name);
+        *out |= bit;
+      }
+      return true;
+    };
+    auto cond = [&](const char* key, ScriptStep* st) {
+      auto it = o.find(key);
+      if (it == o.end())
+        return true;
+      if (!it->second.is<picojson::object>())
+        return ScriptFail(at + "a condition is an object");
+      st->has_cond = true;
+      for (const auto& [k, v] : it->second.get<picojson::object>())
+      {
+        auto kk = keys.find(k);
+        if (kk == keys.end())
+          return ScriptFail(at + "unknown condition key " + k);
+        Term t;
+        t.key = kk->second;
+        std::vector<picojson::value> vals;
+        if (v.is<picojson::array>())
+          vals = v.get<picojson::array>();
+        else
+          vals.push_back(v);
+        for (const auto& x : vals)
+        {
+          if (x.is<picojson::null>())
+            t.vals.push_back(std::nan(""));
+          else if (x.is<bool>())
+            t.vals.push_back(x.get<bool>() ? 1 : 0);
+          else if (x.is<double>())
+            t.vals.push_back(x.get<double>());
+          else
+            return ScriptFail(at + "condition values are numbers, booleans or null");
+        }
+        st->cond.push_back(t);
+      }
+      return true;
+    };
+    ScriptStep st;
+    st.kind = (int)(std::find(std::begin(kKinds), std::end(kKinds), kind) - std::begin(kKinds));
+    long long v;
+    if (!integer("timeout", 0, 1LL << 31, -1, &st.timeout))
+      return false;
+    if (kind == "wait" && !cond("wait", &st))
+      return false;
+    if (kind == "wait_reads")
+    {
+      if (!integer("wait_reads", 0, 1LL << 31, 0, &v))
+        return false;
+      st.reads = (u32)v;
+    }
+    if (kind == "press")
+    {
+      if (!buttons("press", &st.buttons) || !integer("every", 2, 1LL << 31, 30, &v) ||
+          !cond("until", &st))
+        return false;
+      st.every = (u32)v;
+    }
+    if (kind == "hold")
+    {
+      if (!buttons("hold", &st.buttons) || !integer("reads", 0, 1LL << 31, 0, &v))
+        return false;
+      st.reads = (u32)v;
+    }
+    if (kind == "stick")
+    {
+      auto it = o.find("stick");
+      if (!it->second.is<picojson::array>() || it->second.get<picojson::array>().size() != 2)
+        return ScriptFail(at + "stick is [x, y]");
+      const auto& xy = it->second.get<picojson::array>();
+      for (int k = 0; k < 2; k++)
+      {
+        if (!xy[k].is<double>() || xy[k].get<double>() < -128 || xy[k].get<double>() > 127 ||
+            xy[k].get<double>() != (double)(int)xy[k].get<double>())
+          return ScriptFail(at + "stick values are integers in -128..127");
+      }
+      st.sx = (s8)xy[0].get<double>();
+      st.sy = (s8)xy[1].get<double>();
+      if (!integer("reads", 0, 1LL << 31, 0, &v) || !buttons("buttons", &st.buttons))
+        return false;
+      st.reads = (u32)v;
+    }
+    s_steps.push_back(st);
+  }
+  return true;
+}
+
 void LoadSpec()
 {
   s_spec.loaded = true;
@@ -187,6 +412,8 @@ void LoadSpec()
       s_spec.out = word();
     else if (cmd == "inputs")
       s_spec.inputs = word();
+    else if (cmd == "script")
+      s_spec.script = word();
     else if (cmd == "tick")
       s_spec.tick = std::max(1, atoi(word().c_str()));
     else if (cmd == "shot")
@@ -245,19 +472,33 @@ void LoadSpec()
   s_spec.on = true;
   s_sync = fopen((s_spec.out + "/sync.jsonl").c_str(), "w");
   s_state = fopen((s_spec.out + "/state.jsonl").c_str(), "w");
-  s_replay = !s_spec.inputs.empty();
+  s_script = !s_spec.script.empty();
+  s_replay = !s_script && !s_spec.inputs.empty();
+  if (s_script && !LoadScript(s_spec.script))
+  {
+    // A bad script is an error at load, as in the port: no run.
+    s_spec.on = false;
+    fclose(s_sync);
+    fclose(s_state);
+    s_sync = s_state = nullptr;
+    raise(SIGTERM);
+    return;
+  }
   if (s_replay)
     LoadInputs(s_spec.inputs);
   else
     s_rec = fopen((s_spec.out + "/inputs.jsonl").c_str(), "w");
   if (s_sync)
   {
-    fprintf(s_sync, "{\"sync\":\"start\",\"n\":0,\"lockstep\":true,\"record\":%s,\"replay\":%s,\"emu\":\"dolphin\"}\n",
-            s_replay ? "false" : "true", s_replay ? "true" : "false");
+    fprintf(s_sync,
+            "{\"sync\":\"start\",\"n\":0,\"lockstep\":true,\"record\":%s,\"replay\":%s,\"script\":%s,"
+            "\"emu\":\"dolphin\"}\n",
+            s_replay ? "false" : "true", s_replay ? "true" : "false", s_script ? "true" : "false");
     fflush(s_sync);
   }
-  fprintf(stderr, "[fsa-harness] on: hook %08X pads %08X out %s %s (%zu reads)\n", s_spec.hook,
-          s_spec.pads, s_spec.out.c_str(), s_replay ? "replay" : "record", s_inputs.size());
+  fprintf(stderr, "[fsa-harness] on: hook %08X pads %08X out %s %s (%zu reads, %zu steps)\n",
+          s_spec.hook, s_spec.pads, s_spec.out.c_str(),
+          s_script ? "script" : s_replay ? "replay" : "record", s_inputs.size(), s_steps.size());
 }
 
 // --- emulated memory (big-endian, effective addresses; nothing outside RAM is read) ---
@@ -501,7 +742,8 @@ void EmitSync(const char* kind, u32 n)
   fflush(s_sync);
 }
 
-void SyncPoints(const Core::CPUThreadGuard& guard, u32 n)
+// The "scene" sync point: true (and a sync line) when (mode, stage, level) changed since read n-1.
+bool ScenePoint(const Core::CPUThreadGuard& guard, u32 n)
 {
   s32 scene[3];
   for (int k = 0; k < 3; k++)
@@ -517,11 +759,160 @@ void SyncPoints(const Core::CPUThreadGuard& guard, u32 n)
     s_have_scene = true;
     EmitSync("scene", n);
   }
-  const bool tick = n % s_spec.tick == 0;
-  if (tick)
-    EmitSync("tick", n);
-  if (changed || tick)
-    EmitState(guard, changed ? "scene" : "tick", n);
+  return changed;
+}
+
+// A global's value as a number (as the state stream prints it); nullopt when it is null.
+std::optional<double> GlobalValue(const Core::CPUThreadGuard& guard, const Field& f)
+{
+  if (!f.guard.empty() && !Eval(guard, f.guard))
+    return std::nullopt;
+  auto a = Eval(guard, f.path);
+  if (!a)
+    return std::nullopt;
+  const std::string& t = f.type;
+  if (t == "s8")
+    return Rd<s8>(guard, *a);
+  if (t == "u8")
+    return Rd<u8>(guard, *a);
+  if (t == "bool")
+  {
+    auto v = Rd<u8>(guard, *a);
+    return v ? std::optional<double>(*v ? 1 : 0) : std::nullopt;
+  }
+  if (t == "s16")
+    return Rd<s16>(guard, *a);
+  if (t == "u16")
+    return Rd<u16>(guard, *a);
+  if (t == "s32")
+    return Rd<s32>(guard, *a);
+  if (t == "u32")
+    return Rd<u32>(guard, *a);
+  if (t == "f32")
+    return Rd<float>(guard, *a);
+  return std::nullopt;
+}
+
+bool CondHolds(const Core::CPUThreadGuard& guard, const ScriptStep& st)
+{
+  if (!st.has_cond)
+    return false;  // no condition never holds
+  for (const Term& t : st.cond)
+  {
+    std::optional<double> v;
+    if (t.key < 0)
+      v = s_scene[-t.key - 1];
+    else
+      v = GlobalValue(guard, s_spec.globals[t.key]);
+    bool any = false;
+    for (double want : t.vals)
+      if (std::isnan(want) ? !v : (v && *v == want))
+        any = true;
+    if (!any)
+      return false;
+  }
+  return true;
+}
+
+void ScriptStop(const char* why, u32 n)
+{
+  s_script_done = true;
+  if (!s_sync)
+    return;
+  if (strcmp(why, "script_timeout") == 0)
+    fprintf(s_sync, "{\"sync\":\"script_timeout\",\"n\":%u,\"step\":%zu}\n", n, s_step);
+  else
+    fprintf(s_sync, "{\"sync\":\"%s\",\"n\":%u}\n", why, n);
+  fflush(s_sync);
+}
+
+// The input of read n into pad (button, stickX, stickY). A step finished at read n ends before
+// read n and the next starts at read n (zero-read steps allowed). True when a step started.
+bool Script(const Core::CPUThreadGuard& guard, u32 n, u16* button, s8* sx, s8* sy)
+{
+  *button = 0;
+  *sx = *sy = 0;
+  bool started = false;
+  while (!s_script_done)
+  {
+    if (!s_step_active)
+    {
+      if (s_step >= s_steps.size())
+      {
+        ScriptStop("script_end", n);
+        break;
+      }
+      s_step_active = true;
+      s_step_start = n;
+      started = true;
+      if (s_sync)
+      {
+        fprintf(s_sync, "{\"sync\":\"step\",\"n\":%u,\"step\":%zu}\n", n, s_step);
+        fflush(s_sync);
+      }
+    }
+    const ScriptStep& st = s_steps[s_step];
+    const u32 t = n - s_step_start;
+    bool finished = false;
+    switch (st.kind)
+    {
+    case kWait:
+      finished = CondHolds(guard, st);
+      break;
+    case kWaitReads:
+    case kHold:
+    case kStick:
+      finished = t >= st.reads;
+      break;
+    case kPress:
+      finished = t % st.every == 0 && CondHolds(guard, st);
+      break;
+    default:
+      ScriptStop("script_end", n);
+      return started;
+    }
+    if (finished)
+    {
+      s_step++;
+      s_step_active = false;
+      continue;
+    }
+    if (st.timeout >= 0 && t >= (u64)st.timeout)
+    {
+      ScriptStop("script_timeout", n);
+      break;
+    }
+    if (st.kind == kHold || st.kind == kStick || (st.kind == kPress && t % st.every == 0))
+      *button = st.buttons;
+    if (st.kind == kStick)
+    {
+      *sx = st.sx;
+      *sy = st.sy;
+    }
+    break;
+  }
+  return started;
+}
+
+void WriteScriptPads(const Core::CPUThreadGuard& guard, u16 button, s8 sx, s8 sy)
+{
+  for (u32 i = 0; i < 4; i++)
+  {
+    u8 b[12] = {};
+    if (i == 0)
+    {
+      b[0] = (u8)(button >> 8);
+      b[1] = (u8)button;
+      b[2] = (u8)sx;
+      b[3] = (u8)sy;
+    }
+    else
+    {
+      b[10] = 0xFF;  // PAD_ERR_NO_CONTROLLER
+    }
+    for (u32 k = 0; k < 12; k++)
+      PowerPC::MMU::HostTryWrite<u8>(guard, b[k], s_spec.pads + 12 * i + k);
+  }
 }
 
 // PADStatus: u16 button; s8 stickX, stickY, substickX, substickY; u8 triggerL, triggerR,
@@ -618,7 +1009,25 @@ void OnPadRead(const Core::CPUThreadGuard& guard)
     raise(SIGTERM);
     return;
   }
-  SyncPoints(guard, n);
+  const bool scene = ScenePoint(guard, n);
+  u16 button = 0;
+  s8 sx = 0, sy = 0;
+  const bool step = s_script && Script(guard, n, &button, &sx, &sy);
+  bool tick;
+  if (s_script)
+  {
+    if (scene || step)
+      s_anchor = n;
+    tick = n != s_anchor && (n - s_anchor) % s_spec.tick == 0;
+  }
+  else
+  {
+    tick = n % s_spec.tick == 0;
+  }
+  if (tick)
+    EmitSync("tick", n);
+  if (scene || step || tick)
+    EmitState(guard, scene ? "scene" : step ? "step" : "tick", n);
   for (u32 shot : s_spec.shots)
   {
     if (shot == n)
@@ -628,6 +1037,8 @@ void OnPadRead(const Core::CPUThreadGuard& guard)
       Core::SaveScreenShot(name);
     }
   }
+  if (s_script)
+    WriteScriptPads(guard, button, sx, sy);
   if (s_replay)
     Replay(guard, n);
   else
