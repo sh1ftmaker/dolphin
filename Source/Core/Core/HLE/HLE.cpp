@@ -27,7 +27,7 @@ namespace HLE
 static std::map<u32, u32> s_hooked_addresses;
 
 // clang-format off
-constexpr std::array<Hook, 24> os_patches{{
+constexpr std::array<Hook, 25> os_patches{{
     // Placeholder, os_patches[0] is the "non-existent function" index
     {"FAKE_TO_SKIP_0",               HLE_Misc::UnimplementedFunction,       HookType::Replace, HookFlag::Generic},
 
@@ -61,6 +61,7 @@ constexpr std::array<Hook, 24> os_patches{{
     {"GeckoHandlerReturnTrampoline", HLE_Misc::GeckoReturnTrampoline,       HookType::Replace, HookFlag::Fixed},
     {"AppLoaderReport",              HLE_OS::HLE_GeneralDebugPrint,         HookType::Start,   HookFlag::Fixed}, // apploader needs OSReport-like function
     {"FsaHarnessPad",                HLE_FsaHarness::OnPadRead,             HookType::Start,   HookFlag::Fixed}, // FSA behaviour harness (FSA_HARNESS=spec)
+    {"FsaHarnessStage",              HLE_FsaHarness::OnCreateModeScreen,    HookType::Start,   HookFlag::Fixed}, // FSA harness: seed_on_stage
 }};
 // clang-format on
 
@@ -110,6 +111,8 @@ void PatchFixedFunctions(Core::System& system)
   // FSA behaviour harness: off unless FSA_HARNESS names a spec file.
   if (const u32 addr = HLE_FsaHarness::HookAddress())
     Patch(system, addr, "FsaHarnessPad");
+  if (const u32 addr = HLE_FsaHarness::StageHookAddress())
+    Patch(system, addr, "FsaHarnessStage");
 }
 
 void PatchFunctions(Core::System& system)

@@ -22,4 +22,7 @@ namespace HLE_FsaHarness
 // The hook address from the spec, 0 when the harness is off.
 u32 HookAddress();
 void OnPadRead(const Core::CPUThreadGuard& guard);
+// GameRoot_8049EF20::createModeScreen_80135020's entry, 0 when off; applies "seed_on_stage".
+u32 StageHookAddress();
+void OnCreateModeScreen(const Core::CPUThreadGuard& guard);
 }  // namespace HLE_FsaHarness

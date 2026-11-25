@@ -21,6 +21,8 @@
 
 #include "Core/Core.h"
 #include "Core/PowerPC/MMU.h"
+#include "Core/PowerPC/PowerPC.h"
+#include "Core/System.h"
 
 // Spec file (one directive per line, '#' comments; numbers in hex unless noted):
 //   out DIR                 run directory: sync.jsonl, state.jsonl (and inputs.jsonl when recording)
@@ -33,6 +35,8 @@
 //   shot N                  (decimal) save a screenshot at read N (user dir ScreenShots/, as nNNNNNN)
 //   stop N                  (decimal) after read N-1: close the streams and raise SIGTERM
 //   hook ADDR               the instruction after `bl PADRead` in JUTGamePad::read
+//   stagehook ADDR          GameRoot_8049EF20::createModeScreen_80135020's entry: applies a
+//                           script's "seed_on_stage" when r4 (the mode) is 7
 //   pads ADDR               JUTGamePad::mPadStatus (4 x 12-byte PADStatus)
 //   scene_mode PATH | scene_stage PATH | scene_level PATH     (s32; mode is -1 when PATH is null)
 //   watch NAME TYPE GUARD PATH  like global, written under "watch" (not in the port's records)
@@ -76,6 +80,7 @@ struct Spec
   u32 tick = 60;
   bool logreads = false;
   u32 hook = 0;
+  u32 stagehook = 0;  // GameRoot_8049EF20::createModeScreen_80135020 entry (seed_on_stage)
   u32 pads = 0;
   Path scene[3];
   std::vector<Field> globals;
@@ -195,6 +200,10 @@ struct ScriptStep
 };
 std::vector<ScriptStep> s_steps;
 bool s_script = false;
+// "seed_on_stage": applied to gGameRoot_8053AAF8->mRandom.seed at the next createModeScreen(7).
+bool s_seed_armed = false;
+u32 s_seed_on_stage = 0;
+constexpr int kSetSeedOnStage = -100;
 bool s_script_done = false;
 bool s_step_active = false;
 size_t s_step = 0;
@@ -389,15 +398,27 @@ bool LoadScript(const std::string& path)
         return ScriptFail(at + "set is an object of global = number");
       for (const auto& [gname, gval] : sv.get<picojson::object>())
       {
-        // Globals by index, settables after them.
+        // Globals by index, settables after them; the port's aliases; seed_on_stage.
+        static const std::map<std::string, std::string> kSetAliases = {
+            {"stage", "lbl_80529DEC.mStage_0x118"},
+            {"level", "lbl_80529DEC.mLevel_0x11c"},
+            {"seed", "gGameRoot_8053AAF8->mRandom.seed"}};
+        const auto alias = kSetAliases.find(gname);
+        const std::string key = alias != kSetAliases.end() ? alias->second : gname;
         int g = -1;
-        for (size_t q = 0; q < s_spec.globals.size(); q++)
-          if (s_spec.globals[q].name == gname)
+        if (key == "seed_on_stage")
+        {
+          if (!s_spec.stagehook)
+            return ScriptFail(at + "seed_on_stage needs a stagehook in the spec");
+          g = kSetSeedOnStage;
+        }
+        for (size_t q = 0; g == -1 && q < s_spec.globals.size(); q++)
+          if (s_spec.globals[q].name == key)
             g = (int)q;
-        for (size_t q = 0; g < 0 && q < s_spec.settables.size(); q++)
-          if (s_spec.settables[q].name == gname)
+        for (size_t q = 0; g == -1 && q < s_spec.settables.size(); q++)
+          if (s_spec.settables[q].name == key)
             g = (int)(s_spec.globals.size() + q);
-        if (g < 0 || !gval.is<double>())
+        if (g == -1 || !gval.is<double>())
           return ScriptFail(at + "set: unknown global or non-number for " + gname);
         st.sets.emplace_back(g, gval.get<double>());
       }
@@ -451,6 +472,8 @@ void LoadSpec()
       s_spec.shots.push_back((u32)atoll(word().c_str()));
     else if (cmd == "stop")
       s_spec.stop = atoll(word().c_str());
+    else if (cmd == "stagehook")
+      s_spec.stagehook = hex();
     else if (cmd == "hook")
       s_spec.hook = hex();
     else if (cmd == "pads")
@@ -960,10 +983,18 @@ bool Script(const Core::CPUThreadGuard& guard, u32 n, u16* button, s8* sx, s8* s
       break;
     case kSet:
       for (const auto& [g, val] : st.sets)
+      {
+        if (g == kSetSeedOnStage)
+        {
+          s_seed_on_stage = (u32)(s64)val;
+          s_seed_armed = true;
+          continue;
+        }
         SetGlobal(guard,
                   (size_t)g < s_spec.globals.size() ? s_spec.globals[g] :
                                                       s_spec.settables[g - s_spec.globals.size()],
                   val);
+      }
       finished = true;
       break;
     default:
@@ -1087,6 +1118,34 @@ void Close()
   }
 }
 }  // namespace
+
+u32 StageHookAddress()
+{
+  if (!s_spec.loaded)
+    LoadSpec();
+  return s_spec.on ? s_spec.stagehook : 0;
+}
+
+void OnCreateModeScreen(const Core::CPUThreadGuard& guard)
+{
+  if (!s_spec.on || !s_seed_armed)
+    return;
+  if (guard.GetSystem().GetPPCState().gpr[4] != 7)
+    return;
+  for (const Field& f : s_spec.globals)
+  {
+    if (f.name == "gGameRoot_8053AAF8->mRandom.seed")
+    {
+      if (auto a = Eval(guard, f.path))
+      {
+        PowerPC::MMU::HostTryWrite<u32>(guard, s_seed_on_stage, *a);
+        fprintf(stderr, "[fsa-harness] seed %08X applied at stage build (read %u)\n", s_seed_on_stage,
+                s_reads);
+        s_seed_armed = false;
+      }
+    }
+  }
+}
 
 u32 HookAddress()
 {
