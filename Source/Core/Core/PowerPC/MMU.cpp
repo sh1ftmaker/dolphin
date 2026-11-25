@@ -25,6 +25,9 @@
 
 #include "Core/PowerPC/MMU.h"
 
+#include <cstdio>
+#include <cstdlib>
+
 #include <algorithm>
 #include <bit>
 #include <cstddef>
@@ -1218,6 +1221,23 @@ void MMU::GenerateDSIException(u32 effective_address, bool write)
   // DSI exceptions are only supported in MMU mode.
   if (!m_system.IsMMUMode())
   {
+    // FSA harness: name the callers too (LR and the stack's back chain), for placing a bad
+    // access in the game's code. Register values are as last flushed by the JIT.
+    if (getenv("FSA_HARNESS"))
+    {
+      fprintf(stderr, "[fsa-harness] invalid %s %08X pc %08X lr %08X stack", write ? "write" : "read",
+              effective_address, m_ppc_state.pc, m_ppc_state.spr[SPR_LR]);
+      u32 sp = m_ppc_state.gpr[1];
+      for (int k = 0; k < 10 && (sp & 0xFE000000) == 0x80000000 && (sp & 0x01FFFFFF) < 0x01800000; k++)
+      {
+        const u32 next = m_memory.Read_U32(sp & 0x01FFFFFF);
+        if ((next & 0xFE000000) != 0x80000000 || (next & 0x01FFFFFF) >= 0x01800000)
+          break;
+        fprintf(stderr, " %08X", m_memory.Read_U32((next + 4) & 0x01FFFFFF));
+        sp = next;
+      }
+      fprintf(stderr, "\n");
+    }
     if (write)
     {
       PanicAlertFmtT(

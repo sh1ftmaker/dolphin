@@ -27,12 +27,16 @@
 //   inputs FILE             replay this inputs file (docs/HARNESS.md format); without it: record
 //   script FILE             run this input script (fsaport docs/HARNESS.md "Scripted input"); its
 //                           input is recorded to inputs.jsonl; ticks are relative to the anchors
+//   logreads                print "[fsa-harness] read N" to stderr at every read (to place
+//                           Dolphin's own messages, e.g. invalid accesses, at a read)
 //   tick N                  (decimal) tick sync points every N reads (default 60, as the port)
 //   shot N                  (decimal) save a screenshot at read N (user dir ScreenShots/, as nNNNNNN)
 //   stop N                  (decimal) after read N-1: close the streams and raise SIGTERM
 //   hook ADDR               the instruction after `bl PADRead` in JUTGamePad::read
 //   pads ADDR               JUTGamePad::mPadStatus (4 x 12-byte PADStatus)
 //   scene_mode PATH | scene_stage PATH | scene_level PATH     (s32; mode is -1 when PATH is null)
+//   watch NAME TYPE GUARD PATH  like global, written under "watch" (not in the port's records)
+//   settable NAME TYPE PATH  a field a script's `set` step may write (not dumped)
 //   global NAME TYPE GUARD PATH                                (GUARD: a PATH that must be non-null, or -)
 //   actors PATH ARRAY_OFF END_OFF    PATH -> the actor manager; mActors at ARRAY_OFF, mActorEnd at END_OFF
 //   afield NAME TYPE OFF
@@ -70,10 +74,13 @@ struct Spec
   long long stop = -1;
   std::vector<u32> shots;
   u32 tick = 60;
+  bool logreads = false;
   u32 hook = 0;
   u32 pads = 0;
   Path scene[3];
   std::vector<Field> globals;
+  std::vector<Field> settables;  // `set`-only fields, not in the state stream
+  std::vector<Field> watches;    // extra fields under "watch" (Dolphin-side, for localising)
   bool have_actors = false;
   Path actors;
   u32 actor_array = 0, actor_end = 0;
@@ -166,7 +173,8 @@ enum StepKind
   kPress,
   kHold,
   kStick,
-  kEnd
+  kEnd,
+  kSet  // Dolphin-side extension (not in the port's interpreter yet): write globals, zero reads
 };
 struct Term
 {
@@ -183,6 +191,7 @@ struct ScriptStep
   long long timeout = -1;
   bool has_cond = false;
   std::vector<Term> cond;
+  std::vector<std::pair<int, double>> sets;  // kSet: global index, value
 };
 std::vector<ScriptStep> s_steps;
 bool s_script = false;
@@ -221,11 +230,11 @@ bool LoadScript(const std::string& path)
   static const std::pair<const char*, u16> kButtons[] = {
       {"LEFT", 0x1}, {"RIGHT", 0x2}, {"DOWN", 0x4}, {"UP", 0x8}, {"Z", 0x10}, {"R", 0x20},
       {"L", 0x40}, {"A", 0x100}, {"B", 0x200}, {"X", 0x400}, {"Y", 0x800}, {"START", 0x1000}};
-  static const char* kKinds[] = {"wait", "wait_reads", "press", "hold", "stick", "end"};
+  static const char* kKinds[] = {"wait", "wait_reads", "press", "hold", "stick", "end", "set"};
   const std::map<std::string, std::vector<std::string>> allowed = {
       {"wait", {"wait"}},          {"wait_reads", {"wait_reads"}},
       {"press", {"press", "every", "until"}}, {"hold", {"hold", "reads"}},
-      {"stick", {"stick", "reads", "buttons"}}, {"end", {"end"}}};
+      {"stick", {"stick", "reads", "buttons"}}, {"end", {"end"}}, {"set", {"set"}}};
   std::map<std::string, int> keys = {{"mode", -1},
                                      {"stage", -2},
                                      {"level", -3},
@@ -243,7 +252,7 @@ bool LoadScript(const std::string& path)
     const auto& o = arr[i].get<picojson::object>();
     std::string kind;
     int nkinds = 0;
-    for (int k = 0; k < 6; k++)
+    for (int k = 0; k < 7; k++)
     {
       if (o.count(kKinds[k]))
       {
@@ -252,7 +261,7 @@ bool LoadScript(const std::string& path)
       }
     }
     if (nkinds != 1)
-      return ScriptFail(at + "needs exactly one of wait wait_reads press hold stick end");
+      return ScriptFail(at + "needs exactly one of wait wait_reads press hold stick end set");
     const auto& ok = allowed.at(kind);
     for (const auto& [k, v] : o)
       if (k != "timeout" && k != "comment" && std::find(ok.begin(), ok.end(), k) == ok.end())
@@ -373,6 +382,26 @@ bool LoadScript(const std::string& path)
         return false;
       st.reads = (u32)v;
     }
+    if (kind == "set")
+    {
+      const auto& sv = o.at("set");
+      if (!sv.is<picojson::object>())
+        return ScriptFail(at + "set is an object of global = number");
+      for (const auto& [gname, gval] : sv.get<picojson::object>())
+      {
+        // Globals by index, settables after them.
+        int g = -1;
+        for (size_t q = 0; q < s_spec.globals.size(); q++)
+          if (s_spec.globals[q].name == gname)
+            g = (int)q;
+        for (size_t q = 0; g < 0 && q < s_spec.settables.size(); q++)
+          if (s_spec.settables[q].name == gname)
+            g = (int)(s_spec.globals.size() + q);
+        if (g < 0 || !gval.is<double>())
+          return ScriptFail(at + "set: unknown global or non-number for " + gname);
+        st.sets.emplace_back(g, gval.get<double>());
+      }
+    }
     s_steps.push_back(st);
   }
   return true;
@@ -414,6 +443,8 @@ void LoadSpec()
       s_spec.inputs = word();
     else if (cmd == "script")
       s_spec.script = word();
+    else if (cmd == "logreads")
+      s_spec.logreads = true;
     else if (cmd == "tick")
       s_spec.tick = std::max(1, atoi(word().c_str()));
     else if (cmd == "shot")
@@ -440,6 +471,25 @@ void LoadSpec()
         f.guard = ParsePath(g);
       f.path = ParsePath(word());
       s_spec.globals.push_back(f);
+    }
+    else if (cmd == "watch")
+    {
+      Field f;
+      f.name = word();
+      f.type = word();
+      std::string g = word();
+      if (g != "-")
+        f.guard = ParsePath(g);
+      f.path = ParsePath(word());
+      s_spec.watches.push_back(f);
+    }
+    else if (cmd == "settable")
+    {
+      Field f;
+      f.name = word();
+      f.type = word();
+      f.path = ParsePath(word());
+      s_spec.settables.push_back(f);
     }
     else if (cmd == "actors")
     {
@@ -725,6 +775,28 @@ void EmitState(const Core::CPUThreadGuard& guard, const char* kind, u32 n)
       o += "]";
     }
   }
+  if (!s_spec.watches.empty())
+  {
+    o += ",\"watch\":{";
+    for (size_t k = 0; k < s_spec.watches.size(); k++)
+    {
+      const Field& f = s_spec.watches[k];
+      if (k)
+        o += ",";
+      o += "\"" + f.name + "\":";
+      if (!f.guard.empty() && !Eval(guard, f.guard))
+      {
+        o += "null";
+        continue;
+      }
+      auto a = Eval(guard, f.path);
+      if (!a)
+        o += "null";
+      else
+        Value(o, guard, f.type, *a);
+    }
+    o += "}";
+  }
   o += "}\n";
   fputs(o.c_str(), s_state);
   fflush(s_state);
@@ -791,6 +863,25 @@ std::optional<double> GlobalValue(const Core::CPUThreadGuard& guard, const Field
   if (t == "f32")
     return Rd<float>(guard, *a);
   return std::nullopt;
+}
+
+// kSet: write a scalar global (no-op when its pointer path is null).
+void SetGlobal(const Core::CPUThreadGuard& guard, const Field& f, double val)
+{
+  if (!f.guard.empty() && !Eval(guard, f.guard))
+    return;
+  auto a = Eval(guard, f.path);
+  if (!a)
+    return;
+  const std::string& t = f.type;
+  if (t == "s8" || t == "u8" || t == "bool")
+    PowerPC::MMU::HostTryWrite<u8>(guard, (u8)(s32)val, *a);
+  else if (t == "s16" || t == "u16")
+    PowerPC::MMU::HostTryWrite<u16>(guard, (u16)(s32)val, *a);
+  else if (t == "s32" || t == "u32")
+    PowerPC::MMU::HostTryWrite<u32>(guard, (u32)(s64)val, *a);
+  else if (t == "f32")
+    PowerPC::MMU::HostTryWrite<float>(guard, (float)val, *a);
 }
 
 bool CondHolds(const Core::CPUThreadGuard& guard, const ScriptStep& st)
@@ -866,6 +957,14 @@ bool Script(const Core::CPUThreadGuard& guard, u32 n, u16* button, s8* sx, s8* s
       break;
     case kPress:
       finished = t % st.every == 0 && CondHolds(guard, st);
+      break;
+    case kSet:
+      for (const auto& [g, val] : st.sets)
+        SetGlobal(guard,
+                  (size_t)g < s_spec.globals.size() ? s_spec.globals[g] :
+                                                      s_spec.settables[g - s_spec.globals.size()],
+                  val);
+      finished = true;
       break;
     default:
       ScriptStop("script_end", n);
@@ -1009,6 +1108,8 @@ void OnPadRead(const Core::CPUThreadGuard& guard)
     raise(SIGTERM);
     return;
   }
+  if (s_spec.logreads)
+    fprintf(stderr, "[fsa-harness] read %u\n", n);
   const bool scene = ScenePoint(guard, n);
   u16 button = 0;
   s8 sx = 0, sy = 0;
